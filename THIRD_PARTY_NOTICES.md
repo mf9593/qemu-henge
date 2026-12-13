@@ -30,6 +30,10 @@ because every part below is GPL-2.0 compatible.
   | later local work | an opt-in translation cache (`HV_AOT_*`, default off) with its self-test, plus measurement counters (TLB walks/refills, IJC demotions, flush causes, walk sources). The exact file list is the `+++ b/` set of `0001-henge-engine.patch` |
 
   The vendored copy is dated **2026-11-15** against QEMU v11.1.3.
+- That directory is **self-describing**: it carries its own `LICENSE` and
+  `THIRD_PARTY_NOTICES.md` (both inside `0001-henge-engine.patch`), so taking
+  `accel/henge/engine/` alone still tells you the origin, the licence and the
+  modification record.
 
 ## libslirp
 
