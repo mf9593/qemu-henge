@@ -44,7 +44,10 @@ rm -rf "$WORK/.git"
 # 0001..0003 打在 qemu 根；0004 打在 subprojects/slirp 里（它的路径前缀
 # 是 a/src/slirp.c，相对 slirp 子项目根，不是 qemu 根）。
 cd "$WORK"
-for p in "$HERE"/patches/000[123]-*.patch; do
+# 0001/0002 exist only in the private tree; 0004 is applied inside the slirp
+# subproject below (its paths are relative to that root), so skip it here.
+for p in "$HERE"/patches/000[0-9]-*.patch; do
+    case "$(basename "$p")" in 0004-*) continue ;; esac
     echo "apply: $(basename "$p")"
     patch -p1 --batch --forward < "$p" >/dev/null || {
         echo "apply: FAILED $(basename "$p")" >&2

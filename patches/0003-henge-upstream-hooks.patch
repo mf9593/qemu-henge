@@ -1221,7 +1221,7 @@
 +static void aarch64_qcom_oryon_initfn(Object *obj)
 +{
 +    ARMCPU *cpu = ARM_CPU(obj);
-+    aarch64_a76_initfn(obj);
++    aarch64_aa32_a57_init(obj, false); /* qcom-oryon: v8.0 a57 base */
 +    cpu->dtb_compatible = "qcom,oryon";
 +    /* MIDR = implementer(0x51=Qualcomm)<<24 | variant<<20 | arch(0xF=A64)<<16 |
 +       partnum(0x002)<<4 | rev(0). Matches the SM8850 Oryon part id. */

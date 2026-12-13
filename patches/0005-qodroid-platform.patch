@@ -1,0 +1,729 @@
+--- a/audio/aaudio.c
++++ b/audio/aaudio.c
+@@ -0,0 +1,289 @@
++/*
++ * QEMU AAudio audio backend (Android).
++ *
++ * AAudio is the modern low-latency Android audio API (API 26+). Playback-only:
++ * capture (max_voices_in = 0) is not implemented.
++ *
++ * Threading / lifecycle: QEMU's mixeng pushes PCM into write() from the main
++ * loop, so write() only appends to a small mutex-protected ring buffer and
++ * returns; a dedicated pthread drains the ring with blocking AAudioStream_write.
++ *
++ * The AAudio stream is opened LAZILY on the first data that reaches the drain
++ * thread, never at init_out() time. Opening it during device realization (guest
++ * boot) crashed this build with SIGABRT on-device; deferring the open until the
++ * guest actually plays audio keeps VM boot independent of the audio service, and
++ * any open/write failure degrades to silence instead of taking QEMU down.
++ *
++ * Android-only: uses <aaudio/AAudio.h> + the libaaudio NDK stub, which is the
++ * only environment this vendored QEMU is built for.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qemu/audio.h"
++#include "qom/object.h"
++#include <pthread.h>
++#include <time.h>
++#include <aaudio/AAudio.h>
++
++#include "audio_int.h"
++
++#define TYPE_AUDIO_AAUDIO "audio-aaudio"
++OBJECT_DECLARE_SIMPLE_TYPE(AudioAAudio, AUDIO_AAUDIO)
++
++struct AudioAAudio {
++    AudioMixengBackend parent_obj;
++};
++
++typedef struct AAVoiceOut {
++    HWVoiceOut hw;
++    AAudioStream *stream;
++    pthread_t thread;
++    bool thread_started;
++    bool thread_run;
++    bool enabled;
++    bool tried_open;
++    pthread_mutex_t lock;
++    uint8_t *ring;
++    size_t ring_cap;
++    size_t ring_head;
++    size_t ring_count;
++    int bytes_per_frame;
++    /* audsettings kept for the lazy AAudio open */
++    int freq;
++    int nchannels;
++    aaudio_format_t format;
++} AAVoiceOut;
++
++static aaudio_format_t aa_format_for(AudioFormat fmt)
++{
++    switch (fmt) {
++    case AUDIO_FORMAT_S16:
++        return AAUDIO_FORMAT_PCM_I16;
++    case AUDIO_FORMAT_S32:
++        return AAUDIO_FORMAT_PCM_I32;
++    case AUDIO_FORMAT_F32:
++        return AAUDIO_FORMAT_PCM_FLOAT;
++    default:
++        return AAUDIO_FORMAT_PCM_I16;
++    }
++}
++
++/* Lazily open the AAudio output stream once, on the drain thread. Returns the
++ * stream or NULL (leaving it NULL permanently on failure). */
++static AAudioStream *aa_open_stream_once(AAVoiceOut *aa)
++{
++    AAudioStreamBuilder *b = NULL;
++    AAudioStream *stream = NULL;
++    aaudio_result_t r;
++
++    r = AAudio_createStreamBuilder(&b);
++    if (r != AAUDIO_OK || b == NULL) {
++        return NULL;
++    }
++    AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
++    AAudioStreamBuilder_setFormat(b, aa->format);
++    AAudioStreamBuilder_setChannelCount(b, aa->nchannels);
++    AAudioStreamBuilder_setSampleRate(b, aa->freq);
++    AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
++    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_NONE);
++    r = AAudioStreamBuilder_openStream(b, &stream);
++    AAudioStreamBuilder_delete(b);
++    if (r != AAUDIO_OK) {
++        return NULL;
++    }
++    return stream;
++}
++
++/* Producer: called from the QEMU main loop via run_buffer_out. Never blocks on
++ * the device — appends what fits and returns the accepted byte count. */
++static size_t aa_write(HWVoiceOut *hw, void *buf, size_t len)
++{
++    AAVoiceOut *aa = (AAVoiceOut *)hw;
++    size_t freeb, n, start, first;
++
++    pthread_mutex_lock(&aa->lock);
++    freeb = aa->ring_cap - aa->ring_count;
++    n = MIN(len, freeb);
++    n -= n % (size_t)aa->bytes_per_frame; /* keep whole frames */
++    if (n) {
++        start = (aa->ring_head + aa->ring_count) % aa->ring_cap;
++        first = MIN(n, aa->ring_cap - start);
++        memcpy(aa->ring + start, buf, first);
++        if (n > first) {
++            memcpy(aa->ring, (char *)buf + first, n - first);
++        }
++        aa->ring_count += n;
++    }
++    pthread_mutex_unlock(&aa->lock);
++    return n;
++}
++
++static void *aa_thread(void *arg)
++{
++    AAVoiceOut *aa = arg;
++    uint8_t tmp[8192];
++
++    while (aa->thread_run) {
++        size_t avail, n, frames, start, first;
++        aaudio_result_t w;
++        struct timespec ts = { 0, 2000000 }; /* 2 ms */
++
++        pthread_mutex_lock(&aa->lock);
++        if (!aa->enabled) {
++            aa->ring_head = 0;
++            aa->ring_count = 0;
++            avail = 0;
++        } else {
++            avail = aa->ring_count;
++        }
++        n = MIN(avail, sizeof(tmp));
++        n -= n % (size_t)aa->bytes_per_frame;
++        if (n) {
++            start = aa->ring_head;
++            first = MIN(n, aa->ring_cap - start);
++            memcpy(tmp, aa->ring + start, first);
++            if (n > first) {
++                memcpy(tmp + first, aa->ring, n - first);
++            }
++        }
++        pthread_mutex_unlock(&aa->lock);
++
++        if (n == 0) {
++            nanosleep(&ts, NULL);
++            continue;
++        }
++
++        /* Lazy open on first real data. */
++        if (aa->stream == NULL) {
++            if (aa->tried_open) {
++                /* open failed earlier: drop audio silently */
++                pthread_mutex_lock(&aa->lock);
++                aa->ring_head = (aa->ring_head + n) % aa->ring_cap;
++                aa->ring_count -= n;
++                pthread_mutex_unlock(&aa->lock);
++                continue;
++            }
++            aa->stream = aa_open_stream_once(aa);
++            aa->tried_open = true;
++            if (aa->stream == NULL) {
++                continue; /* will drop this chunk next iteration */
++            }
++            AAudioStream_requestStart(aa->stream);
++        }
++
++        frames = n / aa->bytes_per_frame;
++        w = AAudioStream_write(aa->stream, tmp, (int32_t)frames,
++                               20000000 /* 20 ms */);
++        pthread_mutex_lock(&aa->lock);
++        if (w > 0) {
++            aa->ring_head = (aa->ring_head +
++                             (size_t)w * aa->bytes_per_frame) % aa->ring_cap;
++            aa->ring_count -= (size_t)w * aa->bytes_per_frame;
++        } else if (w < 0) {
++            /* Write failed (device gone / not ready): close and give up on
++             * AAudio rather than spin or abort. */
++            AAudioStream_close(aa->stream);
++            aa->stream = NULL;
++            aa->tried_open = true;
++        }
++        pthread_mutex_unlock(&aa->lock);
++    }
++    return NULL;
++}
++
++static int aa_init_out(HWVoiceOut *hw, audsettings *as)
++{
++    AAVoiceOut *aa = (AAVoiceOut *)hw;
++
++    audio_pcm_init_info(&hw->info, as);
++    aa->bytes_per_frame = hw->info.bytes_per_frame;
++    if (aa->bytes_per_frame <= 0) {
++        return -1;
++    }
++    aa->freq = as->freq;
++    aa->nchannels = as->nchannels;
++    aa->format = aa_format_for(as->fmt);
++
++    /* Ring sized for ~250 ms; floor 8 KB. */
++    aa->ring_cap = (size_t)as->freq * aa->bytes_per_frame / 4;
++    if (aa->ring_cap < 8192) {
++        aa->ring_cap = 8192;
++    }
++    aa->ring = g_malloc0(aa->ring_cap);
++    aa->ring_head = 0;
++    aa->ring_count = 0;
++    aa->enabled = false;
++    aa->tried_open = false;
++    aa->stream = NULL;
++    pthread_mutex_init(&aa->lock, NULL);
++
++    hw->samples = 1024;
++    aa->thread_run = true;
++    if (pthread_create(&aa->thread, NULL, aa_thread, aa) != 0) {
++        aa->thread_run = false;
++        pthread_mutex_destroy(&aa->lock);
++        g_free(aa->ring);
++        aa->ring = NULL;
++        return -1;
++    }
++    aa->thread_started = true;
++    return 0;
++}
++
++static void aa_fini_out(HWVoiceOut *hw)
++{
++    AAVoiceOut *aa = (AAVoiceOut *)hw;
++
++    aa->thread_run = false;
++    if (aa->thread_started) {
++        pthread_join(aa->thread, NULL);
++        aa->thread_started = false;
++    }
++    if (aa->stream) {
++        AAudioStream_requestStop(aa->stream);
++        AAudioStream_close(aa->stream);
++        aa->stream = NULL;
++    }
++    pthread_mutex_destroy(&aa->lock);
++    g_free(aa->ring);
++    aa->ring = NULL;
++}
++
++static void aa_enable_out(HWVoiceOut *hw, bool enable)
++{
++    AAVoiceOut *aa = (AAVoiceOut *)hw;
++
++    aa->enabled = enable;
++    /* Stream is opened lazily by the drain thread; nothing to do here. */
++    (void)aa;
++}
++
++static void audio_aaudio_class_init(ObjectClass *klass, const void *data)
++{
++    AudioMixengBackendClass *k = AUDIO_MIXENG_BACKEND_CLASS(klass);
++
++    k->max_voices_out = 1;
++    k->voice_size_out = sizeof(AAVoiceOut);
++    k->max_voices_in = 0;
++    k->voice_size_in = 0;
++
++    k->init_out = aa_init_out;
++    k->fini_out = aa_fini_out;
++    k->write = aa_write;
++    k->buffer_get_free = audio_generic_buffer_get_free;
++    k->run_buffer_out = audio_generic_run_buffer_out;
++    k->enable_out = aa_enable_out;
++}
++
++static const TypeInfo audio_types[] = {
++    {
++        .name = TYPE_AUDIO_AAUDIO,
++        .parent = TYPE_AUDIO_MIXENG_BACKEND,
++        .instance_size = sizeof(AudioAAudio),
++        .class_init = audio_aaudio_class_init,
++    },
++};
++
++DEFINE_TYPES(audio_types)
++module_obj(TYPE_AUDIO_AAUDIO);
+--- a/audio/audio.c
++++ b/audio/audio.c
+@@ -186,6 +186,7 @@
+         break
+ 
+         CASE(NONE, none, );
++        CASE(AAUDIO, aaudio, );
+ #ifdef CONFIG_AUDIO_ALSA
+         CASE(ALSA, alsa, Alsa);
+ #endif
+@@ -271,6 +272,8 @@
+     switch (dev->driver) {
+     case AUDIODEV_DRIVER_NONE:
+         return dev->u.none.out;
++    case AUDIODEV_DRIVER_AAUDIO:
++        return dev->u.aaudio.out;
+ #ifdef CONFIG_AUDIO_ALSA
+     case AUDIODEV_DRIVER_ALSA:
+         return qapi_AudiodevAlsaPerDirectionOptions_base(dev->u.alsa.out);
+@@ -330,6 +333,8 @@
+     switch (dev->driver) {
+     case AUDIODEV_DRIVER_NONE:
+         return dev->u.none.in;
++    case AUDIODEV_DRIVER_AAUDIO:
++        return dev->u.aaudio.in;
+ #ifdef CONFIG_AUDIO_ALSA
+     case AUDIODEV_DRIVER_ALSA:
+         return qapi_AudiodevAlsaPerDirectionOptions_base(dev->u.alsa.in);
+--- a/audio/audio_template.h
++++ b/audio/audio_template.h
+@@ -341,6 +341,8 @@
+     switch (dev->driver) {
+     case AUDIODEV_DRIVER_NONE:
+         return dev->u.none.TYPE;
++    case AUDIODEV_DRIVER_AAUDIO:
++        return dev->u.aaudio.TYPE;
+ #ifdef CONFIG_AUDIO_ALSA
+     case AUDIODEV_DRIVER_ALSA:
+         return qapi_AudiodevAlsaPerDirectionOptions_base(dev->u.alsa.TYPE);
+--- a/audio/meson.build
++++ b/audio/meson.build
+@@ -6,7 +6,12 @@
+   'mixeng.c',
+   'noaudio.c',
+   'wavaudio.c',
++  'aaudio.c',
+ ))
++# Android AAudio backend links the NDK libaaudio stub (playback-only backend
++# for the vendored Android QEMU build). Added directly to audio_ss rather than
++# audio_modules because Android has no loadable audio module directory.
++audio_ss.add(declare_dependency(link_args: ['-laaudio']))
+ 
+ # deprecated since v10.2, to be removed
+ system_ss.add(files('audio-hmp-cmds.c', 'wavcapture.c'))
+--- a/qapi/audio.json
++++ b/qapi/audio.json
+@@ -473,6 +473,7 @@
+ ##
+ { 'enum': 'AudiodevDriver',
+   'data': [ 'none',
++            'aaudio',
+             { 'name': 'alsa', 'if': 'CONFIG_AUDIO_ALSA' },
+             { 'name': 'coreaudio', 'if': 'CONFIG_AUDIO_COREAUDIO' },
+             { 'name': 'dbus', 'if': 'CONFIG_DBUS_DISPLAY' },
+@@ -508,6 +509,7 @@
+   'discriminator': 'driver',
+   'data': {
+     'none':      'AudiodevGenericOptions',
++    'aaudio':    'AudiodevGenericOptions',
+     'alsa':      { 'type': 'AudiodevAlsaOptions',
+                    'if': 'CONFIG_AUDIO_ALSA' },
+     'coreaudio': { 'type': 'AudiodevCoreaudioOptions',
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -427,7 +427,8 @@
+     bs->bl.request_alignment = 0;
+     s->buf_align = 0;
+ 
+-#if defined(__linux__) && defined(STATX_DIOALIGN)
++#if defined(__linux__) && defined(STATX_DIOALIGN) && \
++    (!defined(__ANDROID_API__) || __ANDROID_API__ >= 30)
+     struct statx stx;
+ 
+     /*
+@@ -2012,8 +2013,16 @@
+ static int handle_aiocb_write_zeroes(void *opaque)
+ {
+     RawPosixAIOData *aiocb = opaque;
+-#ifdef CONFIG_FALLOCATE
++    /* `s` is used by the FALLOCATE_ZERO_RANGE / FALLOCATE_PUNCH_HOLE blocks
++     * below, not only by the CONFIG_FALLOCATE one. Android (bionic) has the
++     * FALLOC_FL_* header symbols but no fallocate(3) wrapper, so
++     * CONFIG_FALLOCATE is off while the other two are on - declaring `s` only
++     * under CONFIG_FALLOCATE fails to compile. */
++#if defined(CONFIG_FALLOCATE) || defined(CONFIG_FALLOCATE_ZERO_RANGE) || \
++    defined(CONFIG_FALLOCATE_PUNCH_HOLE)
+     BDRVRawState *s = aiocb->bs->opaque;
++#endif
++#ifdef CONFIG_FALLOCATE
+     int64_t len;
+ #endif
+ 
+--- a/ui/memfd.c
++++ b/ui/memfd.c
+@@ -0,0 +1,293 @@
++/*
++ * Route-A memfd socket-streaming display backend.
++ *
++ * Streams the guest framebuffer as raw XRGB8888 pixels over a loopback TCP
++ * socket to the app's in-process viewer, bypassing the VNC RFB/ZRLE encode +
++ * decode path. Activated purely by the QEMU_MEMFD_PORT environment variable:
++ * when unset the backend is inert (early_init returns without registering
++ * anything), so it is safe to wire unconditionally.
++ *
++ * Lifecycle:
++ *   memfd_display_early_init()  - called from vl.c; reads QEMU_MEMFD_PORT and
++ *                                 arms a machine-init-done notifier.
++ *   memfd_machine_done()        - spawns a detached connect thread.
++ *   memfd_connect_thread()      - connect/reconnect loop: dials 127.0.0.1:<port>,
++ *                                 on success arms the listener and babysits the
++ *                                 socket; when a send fails it closes the socket
++ *                                 and dials again so the viewer can re-attach.
++ *   memfd_register_bh()         - on the main loop, registers the display
++ *                                 change listener once connected.
++ *   memfd_send_frame()          - pushes a rectangle of the framebuffer.
++ *
++ * Wire format (all big-endian). The app's MemfdClient reads a 36-byte header
++ * then w*h*4 pixel bytes of the dirty rect, and blits it at (x,y) inside the
++ * fw*fh framebuffer it tracks:
++ *   u32 magic      = 0x4D464455 ("MFDU")
++ *   u32 fw, u32 fh, u32 x, u32 y, u32 w, u32 h
++ *   u64 frame
++ *   w*h*4 bytes = XRGB8888 pixels of the rect
++ */
++
++#include "qemu/osdep.h"
++#include <sys/socket.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <arpa/inet.h>
++#include <errno.h>
++#include <pthread.h>
++#include "ui/console.h"
++#include "ui/surface.h"
++#include "qemu/main-loop.h"
++#include "system/system.h"
++
++#define MEMFD_MAGIC 0x4D464455
++#define MEMFD_CONNECT_RETRIES 65535
++#define MEMFD_RETRY_INTERVAL_MS 500
++typedef struct MemfdState {
++    int port;
++    int sock_fd;
++    pthread_mutex_t lock;
++    DisplaySurface *surface;
++    uint32_t width;
++    uint32_t height;
++    uint64_t frame;
++    DisplayChangeListener dcl;
++    bool registered;
++    QEMUBH *reg_bh;
++    QEMUBH *resync_bh;
++    Notifier machine_done;
++} MemfdState;
++
++static MemfdState memfd_state;
++
++static bool memfd_format_ok(pixman_format_code_t format)
++{
++    return format == PIXMAN_x8r8g8b8 || format == PIXMAN_a8r8g8b8;
++}
++
++static bool send_all(int fd, const void *buf, size_t len)
++{
++    const char *p = buf;
++    size_t off = 0;
++    while (off < len) {
++        ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL);
++        if (n < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            return false;
++        }
++        if (n == 0) {
++            return false;
++        }
++        off += n;
++    }
++    return true;
++}
++
++static void memfd_send_frame(MemfdState *m, int x, int y, int w, int h)
++{
++    uint32_t hdr[7];
++    uint64_t frame;
++    DisplaySurface *s;
++    int src_stride, fw, fh;
++    uint8_t *data;
++    int row;
++    int fd;
++    bool ok = true;
++
++    pthread_mutex_lock(&m->lock);
++    fd = m->sock_fd;
++    s = m->surface;
++    if (fd < 0 || !s) {
++        pthread_mutex_unlock(&m->lock);
++        return;
++    }
++
++    data = surface_data(s);
++    src_stride = surface_stride(s);
++    fw = surface_width(s);
++    fh = surface_height(s);
++
++    /* Clamp the dirty rect to the surface. */
++    if (x < 0) { w += x; x = 0; }
++    if (y < 0) { h += y; y = 0; }
++    if (x + w > fw) { w = fw - x; }
++    if (y + h > fh) { h = fh - y; }
++    if (w <= 0 || h <= 0) {
++        pthread_mutex_unlock(&m->lock);
++        return;
++    }
++
++    hdr[0] = GUINT32_TO_BE(MEMFD_MAGIC);
++    hdr[1] = GUINT32_TO_BE((uint32_t)fw);
++    hdr[2] = GUINT32_TO_BE((uint32_t)fh);
++    hdr[3] = GUINT32_TO_BE((uint32_t)x);
++    hdr[4] = GUINT32_TO_BE((uint32_t)y);
++    hdr[5] = GUINT32_TO_BE((uint32_t)w);
++    hdr[6] = GUINT32_TO_BE((uint32_t)h);
++    if (!send_all(fd, hdr, sizeof(hdr))) {
++        ok = false;
++        goto out;
++    }
++
++    frame = GUINT64_TO_BE(m->frame);
++    if (!send_all(fd, &frame, sizeof(frame))) {
++        ok = false;
++        goto out;
++    }
++    m->frame++;
++
++    for (row = 0; row < h; row++) {
++        uint8_t *line = data + (size_t)(y + row) * src_stride + (size_t)x * 4;
++        if (!send_all(fd, line, (size_t)w * 4)) {
++            ok = false;
++            break;
++        }
++    }
++
++out:
++    if (!ok) {
++        close(fd);
++        m->sock_fd = -1;
++    }
++    pthread_mutex_unlock(&m->lock);
++}
++
++static void memfd_dpy_gfx_switch(DisplayChangeListener *dcl,
++                                 DisplaySurface *new_surface)
++{
++    MemfdState *m = container_of(dcl, MemfdState, dcl);
++    m->surface = new_surface;
++    m->width = surface_width(new_surface);
++    m->height = surface_height(new_surface);
++    m->frame = 0;
++    memfd_send_frame(m, 0, 0, m->width, m->height);
++}
++
++static void memfd_dpy_gfx_update(DisplayChangeListener *dcl,
++                                 int x, int y, int w, int h)
++{
++    MemfdState *m = container_of(dcl, MemfdState, dcl);
++    memfd_send_frame(m, x, y, w, h);
++}
++
++static bool memfd_dpy_gfx_check_format(DisplayChangeListener *dcl,
++                                       pixman_format_code_t format)
++{
++    return memfd_format_ok(format);
++}
++
++static const DisplayChangeListenerOps memfd_dcl_ops = {
++    .dpy_name = "memfd",
++    .dpy_gfx_switch = memfd_dpy_gfx_switch,
++    .dpy_gfx_update = memfd_dpy_gfx_update,
++    .dpy_gfx_check_format = memfd_dpy_gfx_check_format,
++};
++
++static void memfd_register_bh(void *opaque)
++{
++    MemfdState *m = opaque;
++    if (!m->registered) {
++        qemu_console_register_listener(m->dcl.con, &m->dcl, &memfd_dcl_ops);
++        m->registered = true;
++    }
++    /* A fresh viewer has no pixels yet, and a guest that is idle never emits an
++     * update on its own, so it would stare at a black window until the next
++     * redraw. Push one full-surface frame on every (re)connect. Runs on the main
++     * loop so it cannot race the renderer over the surface. */
++    qemu_bh_schedule(m->resync_bh);
++}
++
++static void memfd_resync_bh(void *opaque)
++{
++    MemfdState *m = opaque;
++    DisplaySurface *s;
++
++    pthread_mutex_lock(&m->lock);
++    s = (m->sock_fd >= 0) ? m->surface : NULL;
++    pthread_mutex_unlock(&m->lock);
++    if (!s) {
++        return;
++    }
++    memfd_send_frame(m, 0, 0, surface_width(s), surface_height(s));
++}
++
++static void *memfd_connect_thread(void *arg)
++{
++    MemfdState *m = arg;
++    struct sockaddr_in addr;
++    int one = 1;
++
++    memset(&addr, 0, sizeof(addr));
++    addr.sin_family = AF_INET;
++    addr.sin_port = htons(m->port);
++    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
++
++    for (;;) {
++        int fd = -1;
++        int retry;
++
++        for (retry = 0; retry < MEMFD_CONNECT_RETRIES && fd < 0; retry++) {
++            fd = socket(AF_INET, SOCK_STREAM, 0);
++            if (fd < 0) {
++                nanosleep(&(struct timespec){0, MEMFD_RETRY_INTERVAL_MS * 1000000L}, NULL);
++                continue;
++            }
++            if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
++                close(fd);
++                fd = -1;
++                nanosleep(&(struct timespec){0, MEMFD_RETRY_INTERVAL_MS * 1000000L}, NULL);
++            }
++        }
++        if (fd < 0) {
++            continue;
++        }
++
++        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++        pthread_mutex_lock(&m->lock);
++        m->sock_fd = fd;
++        pthread_mutex_unlock(&m->lock);
++        qemu_bh_schedule(m->reg_bh);
++
++        pthread_mutex_lock(&m->lock);
++        while (m->sock_fd >= 0) {
++            pthread_mutex_unlock(&m->lock);
++            nanosleep(&(struct timespec){0, 200 * 1000000L}, NULL);
++            pthread_mutex_lock(&m->lock);
++        }
++        pthread_mutex_unlock(&m->lock);
++    }
++    return NULL;
++}
++
++static void memfd_machine_done(Notifier *notifier, void *data)
++{
++    MemfdState *m = container_of(notifier, MemfdState, machine_done);
++    pthread_t thread;
++    pthread_attr_t attr;
++    m->dcl.ops = &memfd_dcl_ops;
++    m->dcl.con = qemu_console_lookup_default();
++    pthread_attr_init(&attr);
++    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++    pthread_create(&thread, &attr, memfd_connect_thread, m);
++    pthread_attr_destroy(&attr);
++}
++
++void memfd_display_early_init(void)
++{
++    const char *env = getenv("QEMU_MEMFD_PORT");
++    if (!env || !*env) {
++        return;
++    }
++    memfd_state.port = atoi(env);
++    if (memfd_state.port <= 0 || memfd_state.port > 0xffff) {
++        return;
++    }
++    memfd_state.sock_fd = -1;
++    pthread_mutex_init(&memfd_state.lock, NULL);
++    memfd_state.reg_bh = qemu_bh_new(memfd_register_bh, &memfd_state);
++    memfd_state.resync_bh = qemu_bh_new(memfd_resync_bh, &memfd_state);
++    memfd_state.machine_done.notify = memfd_machine_done;
++    qemu_add_machine_init_done_notifier(&memfd_state.machine_done);
++}
+\ No newline at end of file
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -56,6 +56,7 @@
+ system_ss.add(files(
+   'input-barrier.c',
+   'input.c',
++  'memfd.c',
+   'ui-hmp-cmds.c',
+   'ui-qmp-cmds.c',
+   'util.c',
+--- a/include/ui/console.h
++++ b/include/ui/console.h
+@@ -360,6 +360,12 @@
+ 
+ void qemu_console_early_init(void);
+ 
++/* Route-A memfd socket-streaming display backend (ui/memfd.c). Reads
++ * QEMU_MEMFD_PORT from the environment; a no-op when unset, so it is safe to
++ * call unconditionally. Declared here so vl.c can invoke it alongside
++ * qemu_console_early_init(). */
++void memfd_display_early_init(void);
++
+ void qemu_console_set_display_gl_ctx(QemuConsole *con, DisplayGLCtx *ctx);
+ 
+ QemuConsole *qemu_console_lookup_default(void);
+--- a/system/vl.c
++++ b/system/vl.c
+@@ -2051,6 +2051,10 @@
+     }
+ 
+     qemu_console_early_init();
++    /* Route-A memfd backend: wires the framebuffer to a raw-pixel TCP stream
++     * for the app's in-process viewer when QEMU_MEMFD_PORT is set. No-op
++     * otherwise, so it is safe to call unconditionally here. */
++    memfd_display_early_init();
+ 
+     if (dpy.has_gl && dpy.gl != DISPLAY_GL_MODE_OFF && display_opengl == 0) {
+ #if defined(CONFIG_OPENGL)
