@@ -17,6 +17,7 @@ henge 是一个 ARM64→ARM64 用户态指令翻译引擎（JIT）：guest 指�
 | `patches/0003-henge-upstream-hooks.patch` | QEMU 上游钩子：`target/arm`、`hw/intc`(GIC)、`hw/arm/virt.c`、`system/`、`ui/`、`util/` 等，让 QEMU 的 CPU/中断/内存模型走 henge 引擎 |
 | `patches/0004-libslirp-dns-env.patch` | libslirp：DNS 用环境变量覆盖（Android 无 `/etc/resolv.conf`） |
 | `patches/0005-qodroid-platform.patch` | Android 平台层：**AAudio 音频后端**（`audio/aaudio.c` + audio/qapi 接线）、**memfd 显示后端**（`ui/memfd.c`、`system/vl.c`、`include/ui/console.h`，`QEMU_MEMFD_PORT` 直传脏矩形）、以及 bionic 构建修复（`block/file-posix.c`：无 `fallocate(3)` 包装、老 `STATX_DIOALIGN`） |
+| `docs/INFERNO-MAP.md` | 逐条核对 Inferno/vphone 的 TCG 优化清单在本引擎里的对应实现与实测：哪些已有、哪些不适用（附 `HV_STATS` 数据与 ThinLTO A/B）。不是优化承诺，是"别再重跑这些实验"的记录 |
 
 ## 从零复现
 
